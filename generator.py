@@ -22,6 +22,9 @@ def generate_bead_video(
     output_dir: str | Path,
     output_format: OutputFormat = "mp4",
     *,
+    individual_speeds: bool = False,
+    speed_variability: float = 0.5,
+    initial_distribution: Literal["uniform", "gaussian"] = "uniform",
     fps: float = 20.0,
     seed: int | None = None,
 ) -> dict[str, Path]:
@@ -36,6 +39,17 @@ def generate_bead_video(
         output_dir: Directory in which all video and annotation outputs are saved.
         output_format: Save the video as an ``"mp4"`` file or a ``"tiff"`` frame
             sequence. The annotations are saved for either format.
+        individual_speeds: If true, independently sample each bead's target
+            speed around ``average_speed``. The sampling range is controlled
+            by ``speed_variability``. If false, every bead uses
+            ``average_speed`` as its target.
+        speed_variability: Fractional half-range for per-bead target speeds
+            when ``individual_speeds`` is true. For example, ``0.5`` samples
+            targets from ``0.5 * average_speed`` to ``1.5 * average_speed``.
+            Must be between 0 and 1.
+        initial_distribution: ``"uniform"`` samples bead centers across the
+            frame. ``"gaussian"`` groups them around one random center with a
+            standard deviation equal to 10% of the smaller frame dimension.
         fps: Frame rate used when writing an MP4.
         seed: Optional random seed for repeatable motion and image noise.
 
@@ -56,6 +70,9 @@ def generate_bead_video(
         bead_size=bead_size,
         average_speed=average_speed,
         output_format=output_format,
+        individual_speeds=individual_speeds,
+        speed_variability=speed_variability,
+        initial_distribution=initial_distribution,
         fps=fps,
         seed=seed,
     )
@@ -76,7 +93,7 @@ def generate_bead_video(
         np.uint16 if num_beads <= np.iinfo(np.uint16).max else np.uint32
     )
     masks = np.zeros((video_length, height, width), dtype=mask_dtype)
-    positions_by_frame = np.empty((video_length, num_beads, 2), dtype=np.float32)
+    positions_by_frame = np.empty((video_length, num_beads, 2), dtype=np.float64)
     video_frames: list[np.ndarray] = []
 
     # Separate random streams make image noise independent of bead motion.
@@ -89,15 +106,23 @@ def generate_bead_video(
         width=width,
         radius=radius,
         num_beads=num_beads,
+        initial_distribution=initial_distribution,
         rng=motion_rng,
     )
     angles = motion_rng.uniform(0.0, 2.0 * math.pi, size=num_beads)
     angular_velocities = np.zeros(num_beads, dtype=np.float64)
-    speeds = np.full(num_beads, average_speed, dtype=np.float64)
+    if individual_speeds:
+        minimum_speed = average_speed * (1.0 - speed_variability)
+        maximum_speed = average_speed * (1.0 + speed_variability)
+        target_speeds = motion_rng.uniform(
+            minimum_speed, maximum_speed, size=num_beads
+        )
+    else:
+        target_speeds = np.full(num_beads, average_speed, dtype=np.float64)
+    speeds = target_speeds.copy()
     velocities = _velocities_from_polar(speeds, angles)
 
-    # Record the current positions, then move the beads to the next frame.
-    # The final frame is recorded without performing an unneeded final step.
+    # Render each frame, then advance the bead state for the next frame.
     for frame_index in tqdm(range(video_length), desc="Generating video"):
         positions_by_frame[frame_index] = positions
         frame, masks[frame_index] = _render_frame(
@@ -108,7 +133,6 @@ def generate_bead_video(
             rng=image_rng,
             mask_dtype=mask_dtype,
         )
-
         if output_format == "tiff":
             _save_tiff_frame(output_directory, frame_index, frame)
         else:
@@ -127,10 +151,10 @@ def generate_bead_video(
         if average_speed > 0.0:
             speeds = np.clip(
                 0.97 * speeds
-                + 0.03 * average_speed
-                + motion_rng.normal(0.0, 0.02 * average_speed, size=num_beads),
-                0.1 * average_speed,
-                1.8 * average_speed,
+                + 0.03 * target_speeds
+                + motion_rng.normal(0.0, 0.02 * target_speeds, size=num_beads),
+                0.1 * target_speeds,
+                1.8 * target_speeds,
             )
         velocities = _velocities_from_polar(speeds, angles)
 
@@ -185,6 +209,9 @@ def _validate_inputs(
     bead_size: float,
     average_speed: float,
     output_format: str,
+    individual_speeds: bool,
+    speed_variability: float,
+    initial_distribution: str,
     fps: float,
     seed: int | None,
 ) -> tuple[int, int]:
@@ -214,6 +241,16 @@ def _validate_inputs(
         raise ValueError("bead_size must fit inside the frame.")
     if not _is_finite_number(average_speed) or average_speed < 0:
         raise ValueError("average_speed must be finite and non-negative.")
+    if not isinstance(individual_speeds, bool):
+        raise ValueError("individual_speeds must be a boolean.")
+    if (
+        not _is_finite_number(speed_variability)
+        or speed_variability < 0.0
+        or speed_variability > 1.0
+    ):
+        raise ValueError("speed_variability must be between 0 and 1.")
+    if initial_distribution not in {"uniform", "gaussian"}:
+        raise ValueError("initial_distribution must be 'uniform' or 'gaussian'.")
     if output_format not in {"mp4", "tiff"}:
         raise ValueError("output_format must be either 'mp4' or 'tiff'.")
     if not _is_finite_number(fps) or fps <= 0:
@@ -248,19 +285,47 @@ def _initialize_positions(
     width: int,
     radius: float,
     num_beads: int,
+    initial_distribution: Literal["uniform", "gaussian"],
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Place beads randomly without overlaps, while keeping them in-frame."""
+    """Place non-overlapping beads using the selected initial distribution."""
     positions = np.empty((num_beads, 2), dtype=np.float64)
     min_distance_squared = (2.0 * radius) ** 2
+    cluster_center = None
+    if initial_distribution == "gaussian":
+        cluster_center = np.array(
+            [
+                rng.uniform(radius, width - radius),
+                rng.uniform(radius, height - radius),
+            ]
+        )
+    cluster_standard_deviation = 0.1 * min(height, width)
+
     for bead_index in range(num_beads):
         for _ in range(2_000):
-            candidate = np.array(
-                [
-                    rng.uniform(radius, width - radius),
-                    rng.uniform(radius, height - radius),
-                ]
-            )
+            if cluster_center is None:
+                candidate = np.array(
+                    [
+                        rng.uniform(radius, width - radius),
+                        rng.uniform(radius, height - radius),
+                    ]
+                )
+            else:
+                candidate = rng.normal(
+                    loc=cluster_center,
+                    scale=cluster_standard_deviation,
+                    size=2,
+                )
+                if width == 2.0 * radius:
+                    candidate[0] = radius
+                if height == 2.0 * radius:
+                    candidate[1] = radius
+                if not (
+                    radius <= candidate[0] <= width - radius
+                    and radius <= candidate[1] <= height - radius
+                ):
+                    continue
+
             if bead_index == 0 or np.all(
                 np.sum((positions[:bead_index] - candidate) ** 2, axis=1)
                 >= min_distance_squared
@@ -269,8 +334,9 @@ def _initialize_positions(
                 break
         else:
             raise ValueError(
-                "Could not place all beads without overlap. Reduce num_beads "
-                "or bead_size, or increase frame_size."
+                "Could not place all beads without overlap using the selected "
+                "initial_distribution. Reduce num_beads or bead_size, increase "
+                "frame_size, or try a different initial_distribution."
             )
     return positions
 

@@ -36,21 +36,33 @@ epsilon_theta ~ Normal(0, 0.035^2)
 
 The damping keeps turns correlated across frames instead of choosing a new
 random direction at every step. Speed is also perturbed smoothly around the
-requested `average_speed` (`s_bar`):
+per-bead target speed (`s_bar_i`). By default, every target is the requested
+`average_speed` (`s_bar`). Set `individual_speeds=True` to sample each target
+independently from a uniform distribution controlled by the fractional
+half-range `speed_variability`:
 
 ```text
-s_t = clip(
-    0.97 * s_(t-1) + 0.03 * s_bar + epsilon_s,
-    0.1 * s_bar,
-    1.8 * s_bar
+alpha = speed_variability, with 0 <= alpha <= 1
+s_bar_i ~ Uniform((1 - alpha) * s_bar, (1 + alpha) * s_bar)
+s_{i,t} = clip(
+    0.97 * s_{i,t-1} + 0.03 * s_bar_i + epsilon_s,
+    0.1 * s_bar_i,
+    1.8 * s_bar_i
 )
-epsilon_s ~ Normal(0, (0.02 * s_bar)^2)
+epsilon_s ~ Normal(0, (0.02 * s_bar_i)^2)
 ```
 
-The velocity components are `v = (s cos(theta), s sin(theta))`. Thus,
-`average_speed` is the target around which individual frame speeds fluctuate;
-it is measured in pixels per frame. If it is zero, beads remain stationary
-unless affected by a collision.
+The velocity components for bead `i` are
+`v_i = (s_i cos(theta_i), s_i sin(theta_i))`. Thus, when
+`individual_speeds=True`, `average_speed` is the midpoint and expected value
+of the initial target-speed distribution; each bead then fluctuates smoothly
+around its own target. Direction headings are already independent for each
+bead in either mode. The default `speed_variability=0.5` reproduces the range
+`0.5 * average_speed` to `1.5 * average_speed`. A value of `0` gives all beads
+the same target speed; `1` allows targets from zero to twice `average_speed`.
+This parameter is ignored when `individual_speeds=False`. Speeds are measured
+in pixels per frame. If `average_speed` is zero, beads remain stationary unless
+affected by a collision.
 
 To keep collision checks reliable at higher speeds, each frame is integrated
 using
@@ -91,10 +103,20 @@ v_j <- v_j + J * n
 The restitution coefficient is `e = 0.97`. It reverses the relative normal
 velocity while reducing its magnitude by 3%; the corresponding normal
 collision energy is reduced by `1 - e^2` (about 5.9%). Tangential velocity is
-unchanged by the idealized collision. Initial bead centers are sampled within
-the frame using rejection sampling, so beads start inside the boundaries and
-do not overlap. If the requested bead count and diameter make placement
-impractical, generation raises an error rather than silently overlapping beads.
+unchanged by the idealized collision.
+
+### Initial bead positions
+
+Choose the starting layout with `initial_distribution`:
+
+- `"uniform"` (default) samples each bead center uniformly over the frame.
+- `"gaussian"` chooses one center uniformly within the valid frame area, then
+  samples bead centers from an isotropic Gaussian around it. The standard
+  deviation is fixed at 10% of the smaller frame dimension.
+
+For either mode, candidates outside the frame or overlapping an already placed
+bead are rejected and sampled again. If a bead cannot be placed after 2,000
+attempts, generation raises an error instead of silently overlapping beads.
 
 ### Pixels, masks, and tracks
 
@@ -133,6 +155,9 @@ outputs = generate_bead_video(
     num_beads=12,
     bead_size=8,            # bead diameter, in pixels
     average_speed=2.0,      # pixels per frame
+    individual_speeds=True, # different target speed for each bead
+    speed_variability=0.5,  # target range: 0.5x to 1.5x average_speed
+    initial_distribution="uniform",  # choose "uniform" or "gaussian"
     output_dir="outputs/bead_run_01",
     output_format="mp4",    # choose "mp4" or "tiff"
     fps=20,                 # used for MP4 output
